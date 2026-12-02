@@ -64,9 +64,11 @@ def anthropic_delta(chunk: Any) -> tuple[str, str]:
         return "", ""
     dtype = getattr(delta, "type", "")
     if dtype == "text_delta":
-        return "content", str(getattr(delta, "text", "") or "")
+        text = getattr(delta, "text", None)
+        return ("content", str(text)) if text else ("", "")
     if dtype == "thinking_delta":
-        return "reasoning", str(getattr(delta, "thinking", "") or "")
+        thought = getattr(delta, "thinking", None)
+        return ("reasoning", str(thought)) if thought else ("", "")
     return "", ""
 
 
@@ -89,6 +91,8 @@ class _StreamRecorder:
     def feed(self, chunk: Any) -> None:
         try:
             kind, text = self._delta(chunk)
+            if not text:
+                return
             if kind == "content":
                 if not self._marked:
                     # Epoch nanoseconds — what the backend's `_completion_start` parses.
@@ -119,19 +123,25 @@ class _StreamRecorder:
 
 class _TracedStream:
     """Passes the provider's stream through untouched while recording it. Iteration, the context
-    manager protocol, `close()` and every other attribute forward to the real object, so callers
-    cannot tell the difference."""
+    manager protocol, `close()`/`aclose()` and every other attribute forward to the real object, so
+    callers cannot tell the difference."""
 
     def __init__(self, inner: Any, rec: _StreamRecorder) -> None:
         self._inner = inner
+        self._cm_target = inner
+        self._iter: Any = None
+        self._aiter: Any = None
         self._rec = rec
 
-    def __iter__(self) -> Any:
+    def __iter__(self) -> _TracedStream:
+        self._iter = iter(self._inner)
         return self
 
     def __next__(self) -> Any:
+        if self._iter is None:
+            self._iter = iter(self._inner)
         try:
-            chunk = next(self._inner)
+            chunk = next(self._iter)
         except StopIteration:
             self._rec.finish()
             raise
@@ -141,12 +151,15 @@ class _TracedStream:
         self._rec.feed(chunk)
         return chunk
 
-    def __aiter__(self) -> Any:
+    def __aiter__(self) -> _TracedStream:
+        self._aiter = self._inner.__aiter__()
         return self
 
     async def __anext__(self) -> Any:
+        if self._aiter is None:
+            self._aiter = self._inner.__aiter__()
         try:
-            chunk = await self._inner.__anext__()
+            chunk = await self._aiter.__anext__()
         except StopAsyncIteration:
             self._rec.finish()
             raise
@@ -157,31 +170,46 @@ class _TracedStream:
         return chunk
 
     def __enter__(self) -> _TracedStream:
-        if hasattr(self._inner, "__enter__"):
-            self._inner.__enter__()
+        if hasattr(self._cm_target, "__enter__"):
+            entered = self._cm_target.__enter__()
+            if entered is not None:
+                self._inner = entered
+                self._iter = None
         return self
 
     def __exit__(self, *exc: Any) -> Any:
         self._rec.finish(exc[1] if len(exc) > 1 and isinstance(exc[1], BaseException) else None)
-        if hasattr(self._inner, "__exit__"):
-            return self._inner.__exit__(*exc)
+        if hasattr(self._cm_target, "__exit__"):
+            return self._cm_target.__exit__(*exc)
         return None
 
     async def __aenter__(self) -> _TracedStream:
-        if hasattr(self._inner, "__aenter__"):
-            await self._inner.__aenter__()
+        if hasattr(self._cm_target, "__aenter__"):
+            entered = await self._cm_target.__aenter__()
+            if entered is not None:
+                self._inner = entered
+                self._aiter = None
         return self
 
     async def __aexit__(self, *exc: Any) -> Any:
         self._rec.finish(exc[1] if len(exc) > 1 and isinstance(exc[1], BaseException) else None)
-        if hasattr(self._inner, "__aexit__"):
-            return await self._inner.__aexit__(*exc)
+        if hasattr(self._cm_target, "__aexit__"):
+            return await self._cm_target.__aexit__(*exc)
         return None
 
     def close(self) -> Any:
         self._rec.finish()
         closer = getattr(self._inner, "close", None)
         return closer() if closer else None
+
+    async def aclose(self) -> Any:
+        self._rec.finish()
+        closer = getattr(self._inner, "aclose", None)
+        if closer is not None:
+            res = closer()
+            return await res if inspect.isawaitable(res) else res
+        sync_closer = getattr(self._inner, "close", None)
+        return sync_closer() if sync_closer else None
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)

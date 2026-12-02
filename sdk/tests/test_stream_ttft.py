@@ -83,6 +83,8 @@ def test_anthropic_delta_reads_thinking_and_text():
 
     assert anthropic_delta(ev("text_delta", text="hi")) == ("content", "hi")
     assert anthropic_delta(ev("thinking_delta", thinking="hmm")) == ("reasoning", "hmm")
+    assert anthropic_delta(ev("text_delta", text="")) == ("", "")
+    assert anthropic_delta(ev("thinking_delta", thinking="")) == ("", "")
     assert anthropic_delta(types.SimpleNamespace(type="message_start")) == ("", "")
 
 
@@ -157,3 +159,132 @@ def test_non_streaming_calls_are_unchanged(monkeypatch):
     wrap_method(r, "create", lambda s, resp: captured.update(resp))
     assert r.create(model="m") == {"ok": True}
     assert captured == {"ok": True}  # capture() still runs for non-streaming
+
+
+def test_empty_anthropic_text_delta_does_not_stamp_ttft(monkeypatch):
+    def ev(dtype, **kw):
+        return types.SimpleNamespace(
+            type="content_block_delta", delta=types.SimpleNamespace(type=dtype, **kw)
+        )
+
+    chunks = [
+        ev("text_delta", text=""),
+        ev("thinking_delta", thinking="plan"),
+        ev("text_delta", text="ok"),
+    ]
+    r, span = _wrapped(chunks, monkeypatch, stream_delta=anthropic_delta)
+    stream = r.create(model="m", stream=True)
+    it = iter(stream)
+    next(it)  # empty text_delta must NOT stamp TTFT
+    assert "tracely.completion_start_time" not in span.attrs
+    next(it)  # thinking_delta must NOT stamp TTFT
+    assert "tracely.completion_start_time" not in span.attrs
+    next(it)  # first non-empty text_delta stamps TTFT
+    assert "tracely.completion_start_time" in span.attrs
+    list(it)
+    assert span.attrs["output"] == {"role": "assistant", "content": "ok", "reasoning": "plan"}
+
+
+def test_iterable_non_iterator_stream_and_context_manager_return(monkeypatch):
+    """Providers may return an iterable (implementing __iter__ without __next__) or a context
+    manager whose __enter__ returns the underlying stream."""
+    import contextlib
+
+    from tracely_sdk import _wrap
+
+    span = FakeSpan()
+    exited = {"cm": False}
+
+    @contextlib.contextmanager
+    def fake_llm(_m):
+        try:
+            yield span
+        finally:
+            span.end()
+
+    monkeypatch.setattr(_wrap, "llm", fake_llm)
+    monkeypatch.setattr(_wrap, "set_io", lambda s, **kw: s.attrs.update(kw))
+
+    class IterableStream:
+        def __init__(self, items):
+            self._items = items
+
+        def __iter__(self):
+            return iter(self._items)
+
+    class StreamManager:
+        def __init__(self, items):
+            self._items = items
+
+        def __enter__(self):
+            return IterableStream(self._items)
+
+        def __exit__(self, *exc):
+            exited["cm"] = True
+
+    class R:
+        def create(self, **kwargs):
+            return StreamManager([_chunk(content="hello "), _chunk(content="world")])
+
+    r = R()
+    wrap_method(r, "create", lambda s, resp: None)
+    with r.create(model="m", stream=True) as stream:
+        items = list(stream)
+
+    assert len(items) == 2
+    assert exited["cm"] is True
+    assert span.ended is True
+    assert span.attrs["output"] == {"role": "assistant", "content": "hello world"}
+
+
+def test_async_iterable_stream_and_aclose(monkeypatch):
+    import asyncio
+    import contextlib
+
+    from tracely_sdk import _wrap
+
+    span = FakeSpan()
+    closed = {"inner": False}
+
+    @contextlib.contextmanager
+    def fake_llm(_m):
+        try:
+            yield span
+        finally:
+            span.end()
+
+    monkeypatch.setattr(_wrap, "llm", fake_llm)
+    monkeypatch.setattr(_wrap, "set_io", lambda s, **kw: s.attrs.update(kw))
+
+    class AsyncIterableStream:
+        def __init__(self, items):
+            self._items = items
+
+        def __aiter__(self):
+            async def _gen():
+                for item in self._items:
+                    yield item
+
+            return _gen()
+
+        async def aclose(self):
+            closed["inner"] = True
+
+    class AsyncR:
+        async def create(self, **kwargs):
+            return AsyncIterableStream([_chunk(content="a"), _chunk(content="b")])
+
+    async def _run():
+        r = AsyncR()
+        wrap_method(r, "create", lambda s, resp: None)
+        stream = await r.create(model="m", stream=True)
+        ait = stream.__aiter__()
+        first = await ait.__anext__()
+        assert first.choices[0].delta.content == "a"
+        assert span.ended is False
+        await stream.aclose()
+
+    asyncio.run(_run())
+    assert closed["inner"] is True
+    assert span.ended is True
+    assert span.attrs["output"] == {"role": "assistant", "content": "a"}
