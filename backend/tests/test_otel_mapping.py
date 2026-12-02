@@ -763,3 +763,156 @@ def test_tool_calls_indexed_from_anthropic_tool_use_blocks() -> None:
         }
     )
     assert e["tool_call_names"] == ["get_weather"]
+
+
+def test_tool_enrichment_handles_mixed_missing_and_datetime_start_times() -> None:
+    """An OTLP batch mixing spans with start_time_unix_nano=0 (start_time=None) and real
+    timestamps must not raise TypeError when sorting sibling spans during tool enrichment."""
+    s1 = Span(
+        name="span-with-time",
+        trace_id=b"\x09" * 16,
+        span_id=b"\x01" * 8,
+        start_time_unix_nano=1_000_000_000,
+        end_time_unix_nano=2_000_000_000,
+    )
+    s2 = Span(
+        name="span-without-time",
+        trace_id=b"\x09" * 16,
+        span_id=b"\x02" * 8,
+        start_time_unix_nano=0,
+        end_time_unix_nano=0,
+    )
+    ss = ScopeSpans(scope=InstrumentationScope(name="test"), spans=[s1, s2])
+    rs = ResourceSpans(resource=Resource(attributes=[_kv("service.name", "svc")]), scope_spans=[ss])
+    events = events_from_request(ExportTraceServiceRequest(resource_spans=[rs]), "p")
+    assert len(events) == 2
+
+
+def test_tool_enrichment_preserves_order_across_mixed_tool_names() -> None:
+    """When one generation invokes different tools plus repeated calls of the same tool under
+    one parent without tool_call_id, each repeated tool matches its own occurrence rather than
+    indexing by its position among all sibling tools."""
+    from datetime import datetime, timezone
+
+    from tracely.otel.tool_enrichment import _enrich_tool_io
+
+    def _ts(sec: int) -> datetime:
+        return datetime(2026, 1, 1, 0, 0, sec, tzinfo=timezone.utc)
+
+    events = [
+        {
+            "span_id": "g1", "trace_id": "T", "parent_span_id": "root",
+            "type": "GENERATION", "start_time": _ts(1),
+            "output": json.dumps([{
+                "role": "assistant",
+                "tool_calls": [
+                    {"id": "c_lookup", "function": {"name": "lookup", "arguments": '{"id":"1"}'}},
+                    {"id": "c_fetch_1", "function": {"name": "fetch", "arguments": '{"url":"https://a"}'}},
+                    {"id": "c_fetch_2", "function": {"name": "fetch", "arguments": '{"url":"https://b"}'}},
+                ],
+            }]),
+        },
+        {"span_id": "t0", "trace_id": "T", "parent_span_id": "root", "type": "TOOL", "name": "lookup", "start_time": _ts(2), "input": "", "output": ""},
+        {"span_id": "t1", "trace_id": "T", "parent_span_id": "root", "type": "TOOL", "name": "fetch", "start_time": _ts(3), "input": "", "output": ""},
+        {"span_id": "t2", "trace_id": "T", "parent_span_id": "root", "type": "TOOL", "name": "fetch", "start_time": _ts(4), "input": "", "output": ""},
+        {
+            "span_id": "g2", "trace_id": "T", "parent_span_id": "root",
+            "type": "GENERATION", "start_time": _ts(5),
+            "input": json.dumps([
+                {"role": "tool", "tool_call_id": "c_lookup", "content": "user-1"},
+                {"role": "tool", "tool_call_id": "c_fetch_1", "content": "body-a"},
+                {"role": "tool", "tool_call_id": "c_fetch_2", "content": "body-b"},
+            ]),
+        },
+    ]
+    _enrich_tool_io(events)
+    by_id = {e["span_id"]: e for e in events}
+    assert json.loads(by_id["t0"]["input"]) == {"id": "1"}
+    assert by_id["t0"]["output"] == "user-1"
+    assert json.loads(by_id["t1"]["input"]) == {"url": "https://a"}
+    assert by_id["t1"]["output"] == "body-a"
+    assert json.loads(by_id["t2"]["input"]) == {"url": "https://b"}
+    assert by_id["t2"]["output"] == "body-b"
+
+
+def test_tool_enrichment_scopes_positional_index_per_generation_across_turns() -> None:
+    """Earlier turns' TOOL spans under the same parent must not shift the positional index for
+    repeated calls in a later generation."""
+    from datetime import datetime, timezone
+
+    from tracely.otel.tool_enrichment import _enrich_tool_io
+
+    def _ts(sec: int) -> datetime:
+        return datetime(2026, 1, 1, 0, 0, sec, tzinfo=timezone.utc)
+
+    events = [
+        {
+            "span_id": "g1", "trace_id": "T", "parent_span_id": "root",
+            "type": "GENERATION", "start_time": _ts(1),
+            "output": json.dumps([{"role": "assistant", "tool_calls": [
+                {"id": "c1", "function": {"name": "search", "arguments": '{"q":"turn1"}'}},
+            ]}]),
+        },
+        {"span_id": "t1", "trace_id": "T", "parent_span_id": "root", "type": "TOOL", "name": "search", "start_time": _ts(2), "input": "", "output": ""},
+        {
+            "span_id": "g2", "trace_id": "T", "parent_span_id": "root",
+            "type": "GENERATION", "start_time": _ts(3),
+            "input": json.dumps([{"role": "tool", "tool_call_id": "c1", "content": "res1"}]),
+            "output": json.dumps([{"role": "assistant", "tool_calls": [
+                {"id": "c2", "function": {"name": "search", "arguments": '{"q":"turn2-a"}'}},
+                {"id": "c3", "function": {"name": "search", "arguments": '{"q":"turn2-b"}'}},
+            ]}]),
+        },
+        {"span_id": "t2", "trace_id": "T", "parent_span_id": "root", "type": "TOOL", "name": "search", "start_time": _ts(4), "input": "", "output": ""},
+        {"span_id": "t3", "trace_id": "T", "parent_span_id": "root", "type": "TOOL", "name": "search", "start_time": _ts(5), "input": "", "output": ""},
+        {
+            "span_id": "g3", "trace_id": "T", "parent_span_id": "root",
+            "type": "GENERATION", "start_time": _ts(6),
+            "input": json.dumps([
+                {"role": "tool", "tool_call_id": "c2", "content": "res2-a"},
+                {"role": "tool", "tool_call_id": "c3", "content": "res2-b"},
+            ]),
+        },
+    ]
+    _enrich_tool_io(events)
+    by_id = {e["span_id"]: e for e in events}
+    assert json.loads(by_id["t1"]["input"]) == {"q": "turn1"}
+    assert by_id["t1"]["output"] == "res1"
+    assert json.loads(by_id["t2"]["input"]) == {"q": "turn2-a"}
+    assert by_id["t2"]["output"] == "res2-a"
+    assert json.loads(by_id["t3"]["input"]) == {"q": "turn2-b"}
+    assert by_id["t3"]["output"] == "res2-b"
+
+
+def test_tool_enrichment_isolates_parentless_siblings_by_trace() -> None:
+    """Parentless TOOL spans from different traces in one OTLP batch must not share a sibling
+    positional bucket."""
+    from tracely.otel.tool_enrichment import _enrich_tool_io
+
+    events = [
+        {
+            "span_id": "a_g1", "trace_id": "A", "parent_span_id": "", "type": "GENERATION",
+            "start_time": "1",
+            "output": json.dumps([{"role": "assistant", "tool_calls": [
+                {"id": "ca", "function": {"name": "calc", "arguments": '{"x":1}'}},
+            ]}]),
+        },
+        {"span_id": "a_t1", "trace_id": "A", "parent_span_id": "", "type": "TOOL", "name": "calc", "start_time": "2", "input": "", "output": ""},
+        {
+            "span_id": "b_g1", "trace_id": "B", "parent_span_id": "", "type": "GENERATION",
+            "start_time": "3",
+            "output": json.dumps([{"role": "assistant", "tool_calls": [
+                {"id": "cb", "function": {"name": "calc", "arguments": '{"x":2}'}},
+            ]}]),
+        },
+        {"span_id": "b_t1", "trace_id": "B", "parent_span_id": "", "type": "TOOL", "name": "calc", "start_time": "4", "input": "", "output": ""},
+        {
+            "span_id": "b_g2", "trace_id": "B", "parent_span_id": "", "type": "GENERATION",
+            "start_time": "5",
+            "input": json.dumps([{"role": "tool", "content": "result-b"}]),
+        },
+    ]
+    _enrich_tool_io(events)
+    by_id = {e["span_id"]: e for e in events}
+    assert json.loads(by_id["b_t1"]["input"]) == {"x": 2}
+    assert by_id["b_t1"]["output"] == "result-b"

@@ -117,13 +117,19 @@ def _enrich_tool_io(events: list[dict[str, Any]]) -> None:
     by_id: dict[str, dict[str, Any]] = {e["span_id"]: e for e in events if e.get("span_id")}
     if not by_id:
         return
-    # children-by-parent for sibling-order matching
-    children: dict[str, list[dict[str, Any]]] = {}
+    # children-by-(trace, parent) for sibling-order matching — scoping by trace_id ensures
+    # parentless spans from different traces in one OTLP batch never share sibling indices.
+    children: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for e in events:
-        children.setdefault(e.get("parent_span_id") or "", []).append(e)
+        parent_key = (e.get("trace_id") or "", e.get("parent_span_id") or "")
+        children.setdefault(parent_key, []).append(e)
     # Sort each parent's children by start_time so positional indices are stable.
+    # Missing start_time (None/"") sorts last via a sentinel tuple so mixed datetime/None
+    # spans do not raise TypeError during OTLP batch ingestion.
     for siblings in children.values():
-        siblings.sort(key=lambda x: x.get("start_time") or "")
+        siblings.sort(
+            key=lambda x: (1, "") if x.get("start_time") in (None, "") else (0, x["start_time"])
+        )
 
     # Index GENERATION spans by trace_id so the lookup is per-trace. Two indexes: the one keyed
     # on `output` supplies a tool's ARGUMENTS (the call the model made), the one keyed on `input`
@@ -181,33 +187,37 @@ def _enrich_tool_io(events: list[dict[str, Any]]) -> None:
         calls = _extract_tool_calls(gen.get("output") or "")
         if not calls:
             continue
+        parent_key = (ev.get("trace_id") or "", ev.get("parent_span_id") or "")
+        same_parent_tools = [
+            s for s in children.get(parent_key, [])
+            if s.get("type") == TOOL
+        ]
         # 1) try tool_call_id match (most precise)
         tcid = ev.get("tool_call_id") or ""
         match = next(
             (c for c in calls if c.get("id") and str(c["id"]) == str(tcid)), None
         ) if tcid else None
-        # 2) fall back to name + positional order among same-parent TOOL siblings
+        # 2) fall back to name + positional order among same-parent TOOL siblings belonging
+        # to the same preceding generation (so earlier turns and other tool names don't shift
+        # the index into `named` or `calls`).
         if match is None:
             name = (ev.get("name") or "").lower()
-            same_parent_tools = [
-                s for s in children.get(ev.get("parent_span_id") or "", [])
-                if s.get("type") == TOOL
-            ]
-            idx_in_parent = same_parent_tools.index(ev) if ev in same_parent_tools else -1
+            same_gen_tools = [s for s in same_parent_tools if _nearest_gen(s) is gen]
+            same_name_tools = [s for s in same_gen_tools if (s.get("name") or "").lower() == name]
+            idx_by_name = next((i for i, s in enumerate(same_name_tools) if s is ev), -1)
+            idx_in_gen = next((i for i, s in enumerate(same_gen_tools) if s is ev), -1)
             named = [c for c in calls if (c.get("name") or "").lower() == name]
-            if named and 0 <= idx_in_parent < len(named):
-                match = named[idx_in_parent]
+            if named and 0 <= idx_by_name < len(named):
+                match = named[idx_by_name]
             elif named:
                 match = named[0]
-            elif 0 <= idx_in_parent < len(calls):
-                match = calls[idx_in_parent]
+            elif 0 <= idx_in_gen < len(calls):
+                match = calls[idx_in_gen]
         if not match:
             continue
         if not has_full_input and match.get("args") is not None:
             args = match["args"]
-            ev["input"] = _to_str(args) if not isinstance(args, str) else args
-            if not isinstance(args, str):
-                ev["input"] = json.dumps(args)
+            ev["input"] = args if isinstance(args, str) else json.dumps(args)
         # Reconstruct output from the NEXT generation's tool results
         if not ev.get("output"):
             next_gen = _next_gen_after(ev)
@@ -218,11 +228,7 @@ def _enrich_tool_io(events: list[dict[str, Any]]) -> None:
                     ev["output"] = results[str(cid)]
                 else:
                     # positional fallback (no tool_call_id propagation)
-                    same_parent_tools = [
-                        s for s in children.get(ev.get("parent_span_id") or "", [])
-                        if s.get("type") == TOOL
-                    ]
-                    idx_in_parent = same_parent_tools.index(ev) if ev in same_parent_tools else -1
+                    idx_in_parent = next((i for i, s in enumerate(same_parent_tools) if s is ev), -1)
                     pos_key = f"__pos_{idx_in_parent}"
                     if pos_key in results:
                         ev["output"] = results[pos_key]
