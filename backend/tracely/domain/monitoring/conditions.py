@@ -27,8 +27,9 @@ event types (and vice versa) so a mis-typed condition stays silent instead of pa
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
-from typing import Iterable
+from typing import Any, Iterable
 
 
 @dataclass(frozen=True)
@@ -59,16 +60,38 @@ EVENT_TYPES = frozenset({"gate_failed", "trace_failed", "cluster_new"})
 _TYPES = POLLED_TYPES
 
 
-def evaluate_condition(spec: dict, samples: Iterable[Sample]) -> Verdict:
+def _parse_min_samples(raw: Any) -> int:
+    if raw is None or raw == "" or isinstance(raw, bool):
+        return 1
+    try:
+        return max(int(raw), 1)
+    except (TypeError, ValueError):
+        return 1
+
+
+def _parse_threshold(raw: Any) -> float | None:
+    if raw is None or raw == "":
+        return 0.0
+    if isinstance(raw, bool):
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) else None
+
+
+def evaluate_condition(spec: dict | None, samples: Iterable[Sample]) -> Verdict:
     """Evaluate `spec` (a `Monitor.condition` JSON dict) against `samples`. Pure. The orchestrator
     is responsible for filtering samples to the window + agent BEFORE calling this — so this
     layer can be tested without ClickHouse."""
+    spec_dict = spec if isinstance(spec, dict) else {}
     items = list(samples)
-    cond_type = str(spec.get("type") or "").strip()
+    cond_type = str(spec_dict.get("type") or "").strip()
     if cond_type not in _TYPES:
         return Verdict(False, f"unknown condition type {cond_type!r}", None, 0, "unknown_condition")
 
-    min_samples = max(int(spec.get("min_samples") or 1), 1)
+    min_samples = _parse_min_samples(spec_dict.get("min_samples"))
     n = len(items)
     if n < min_samples:
         return Verdict(
@@ -79,7 +102,10 @@ def evaluate_condition(spec: dict, samples: Iterable[Sample]) -> Verdict:
             "min_samples_unmet",
         )
 
-    threshold = float(spec.get("threshold") or 0.0)
+    raw_threshold = spec_dict.get("threshold")
+    threshold = _parse_threshold(raw_threshold)
+    if threshold is None:
+        return Verdict(False, f"invalid threshold {raw_threshold!r}", None, n, "invalid_threshold")
     if cond_type in ("fail_rate_over", "trace_failure_rate"):
         return _evaluate_rate(items, threshold, cond_type)
     # score_below
@@ -101,8 +127,14 @@ def _evaluate_rate(samples: list[Sample], threshold: float, cond_type: str) -> V
 
 
 def _evaluate_score_below(samples: list[Sample], threshold: float) -> Verdict:
-    # Average over samples that actually carry a numeric value; if NONE do, we can't evaluate.
-    values = [s.value for s in samples if s.value is not None]
+    # Average over samples that actually carry a finite numeric value; if NONE do, we can't evaluate.
+    values = [
+        float(s.value)
+        for s in samples
+        if isinstance(s.value, (int, float))
+        and not isinstance(s.value, bool)
+        and math.isfinite(s.value)
+    ]
     if not values:
         return Verdict(False, "no numeric values in window", None, len(samples), "no_numeric_values")
     avg = sum(values) / len(values)
@@ -140,18 +172,30 @@ def event_matches(spec: dict, event: dict, target_agent: str = "") -> bool:
     - `contains`: case-insensitive substring of `text` (the failure reason, gate summary or
       cluster label) — this is the "page me when a conversation errors with xyz" knob.
     """
-    if str((spec or {}).get("type") or "").strip() != str((event or {}).get("type") or "").strip():
+    spec_dict = spec if isinstance(spec, dict) else {}
+    event_dict = event if isinstance(event, dict) else {}
+    cond_type = str(spec_dict.get("type") or "").strip()
+    if cond_type not in EVENT_TYPES or cond_type != str(event_dict.get("type") or "").strip():
         return False
     scope = (target_agent or "").strip()
-    if scope and scope not in {str(event.get("agent") or ""), str(event.get("agent_id") or "")}:
+    if scope and scope not in {
+        str(event_dict.get("agent") or "").strip(),
+        str(event_dict.get("agent_id") or "").strip(),
+    }:
         return False
-    env = str(spec.get("env") or "").strip()
-    if env and env != str(event.get("env") or "").strip():
+    env = str(spec_dict.get("env") or "").strip()
+    if env and env != str(event_dict.get("env") or "").strip():
         return False
-    score_name = str(spec.get("score_name") or "").strip()
-    if score_name and score_name not in [str(n) for n in event.get("score_names") or []]:
-        return False
-    needle = str(spec.get("contains") or "").strip().lower()
-    if needle and needle not in str(event.get("text") or "").lower():
+    score_name = str(spec_dict.get("score_name") or "").strip()
+    if score_name:
+        raw_names = event_dict.get("score_names")
+        if isinstance(raw_names, str):
+            names = {raw_names.strip()} if raw_names.strip() else set()
+        else:
+            names = {str(n).strip() for n in (raw_names or []) if str(n).strip()}
+        if score_name not in names:
+            return False
+    needle = str(spec_dict.get("contains") or "").strip().lower()
+    if needle and needle not in str(event_dict.get("text") or "").lower():
         return False
     return True
