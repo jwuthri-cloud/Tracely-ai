@@ -223,3 +223,53 @@ def test_polled_evaluator_refuses_an_event_type():
     # paging on an empty window.
     v = evaluate_condition({"type": "gate_failed"}, _samples(["FAIL"] * 10))
     assert v.fires is False and v.skipped_reason == "unknown_condition"
+
+
+def test_event_matches_refuses_polled_unknown_and_empty_types():
+    assert event_matches({}, {}) is False
+    assert event_matches({"type": "fail_rate_over"}, {"type": "fail_rate_over"}) is False
+    assert event_matches({"type": "magic"}, {"type": "magic"}) is False
+
+
+def test_event_matches_handles_string_score_names_and_whitespace_agent():
+    event = {
+        **TRACE_EVENT,
+        "agent": " support-bot ",
+        "score_names": "tracely.run.grounded",
+    }
+    assert event_matches({"type": "trace_failed", "score_name": "tracely.run.grounded"}, event, "support-bot") is True
+    assert event_matches({"type": "trace_failed", "score_name": "t"}, event, "support-bot") is False
+
+
+def test_score_below_ignores_non_finite_and_bool_values():
+    v = evaluate_condition(
+        _sb(min_samples=4),
+        _samples(["FAIL"] * 4, [0.2, float("nan"), float("inf"), 0.4]),
+    )
+    assert v.fires is True
+    assert v.score is not None and abs(v.score - 0.3) < 0.001
+    assert v.sample_size == 2
+
+    only_nan = evaluate_condition(
+        _sb(min_samples=2),
+        _samples(["PASS", "PASS"], [float("nan"), True]),  # type: ignore[list-item]
+    )
+    assert only_nan.fires is False
+    assert only_nan.skipped_reason == "no_numeric_values"
+
+
+def test_evaluate_condition_handles_none_spec_and_invalid_threshold_safely():
+    v_none = evaluate_condition(None, _samples(["FAIL"] * 5))  # type: ignore[arg-type]
+    assert v_none.fires is False and v_none.skipped_reason == "unknown_condition"
+
+    v_nan = evaluate_condition(
+        {"type": "fail_rate_over", "threshold": float("nan"), "min_samples": 1},
+        _samples(["FAIL"] * 5),
+    )
+    assert v_nan.fires is False and v_nan.skipped_reason == "invalid_threshold"
+
+    v_bad = evaluate_condition(
+        {"type": "fail_rate_over", "threshold": "not-a-number", "min_samples": "bad"},
+        _samples(["FAIL"] * 5),
+    )
+    assert v_bad.fires is False and v_bad.skipped_reason == "invalid_threshold"
