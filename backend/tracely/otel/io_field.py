@@ -153,16 +153,18 @@ def _io_field(attrs: dict[str, Any], direction: str) -> str | None:
     # into JSON. CrewAI's tools and the OpenAI Agents SDK's conversation-history tool messages
     # both emit the Python-repr shape; normalizing here means the UI never has to deal with
     # single-quote dicts.
-    if isinstance(raw, str) and raw.startswith(("[", "{")):
-        try:
-            parsed = json.loads(raw)
-        except (json.JSONDecodeError, ValueError):
-            parsed = _parse_litellm_attr(raw)
-        if parsed is not None:
-            # Only drop when this *looks like* a message structure with no text — a tool's
-            # `{"status": "out_for_delivery", ...}` is a legitimate structured payload even
-            # though it has no `text`/`content`/`value` key.
-            if _looks_like_messages(parsed) and not _has_text(parsed):
-                return None
-            return _to_str(_normalize_parsed(parsed))
+    if isinstance(raw, str):
+        t = raw.strip()
+        if t.startswith(("[", "{")):
+            try:
+                parsed = json.loads(t)
+            except (json.JSONDecodeError, ValueError):
+                parsed = _parse_litellm_attr(t)
+            if parsed is not None:
+                # Only drop when this *looks like* a message structure with no text — a tool's
+                # `{"status": "out_for_delivery", ...}` is a legitimate structured payload even
+                # though it has no `text`/`content`/`value` key.
+                if _looks_like_messages(parsed) and not _has_text(parsed):
+                    return None
+                return _to_str(_normalize_parsed(parsed))
     return _to_str(raw)

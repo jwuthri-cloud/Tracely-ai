@@ -83,23 +83,28 @@ def first_token_time(span: Any) -> datetime | None:
     """
     for event in getattr(span, "events", None) or ():
         if getattr(event, "name", "") == _FIRST_TOKEN_EVENT:
-            return _ns_to_dt(getattr(event, "time_unix_nano", 0) or 0)
+            dt = _ns_to_dt(getattr(event, "time_unix_nano", 0) or 0)
+            if dt is not None:
+                return dt
     return None
+
+
+def _parse_json_str(raw: Any) -> Any:
+    if isinstance(raw, str):
+        t = raw.strip()
+        if t.startswith(("{", "[")):
+            try:
+                return json.loads(t)
+            except (ValueError, json.JSONDecodeError):
+                return raw
+    return raw
 
 
 def _payload(a: dict[str, Any]) -> Any:
     """The message body out of an event's attributes — parsed when it is a JSON string."""
     for key in _BODY_KEYS:
         if key in a and a[key] not in (None, ""):
-            raw = a[key]
-            if isinstance(raw, str):
-                t = raw.strip()
-                if t.startswith(("{", "[")):
-                    try:
-                        return json.loads(t)
-                    except (ValueError, json.JSONDecodeError):
-                        return raw
-            return raw
+            return _parse_json_str(a[key])
     return None
 
 
@@ -117,17 +122,34 @@ def events_io(span: Any) -> tuple[list | None, list | None]:
             continue
         a = _event_attrs(event)
         body = _payload(a)
+        tool_calls = _parse_json_str(a["tool_calls"]) if a.get("tool_calls") not in (None, "") else None
         if name == _CHOICE_EVENT:
             # The choice body is usually the assistant message itself, sometimes wrapped.
-            msg = body.get("message") if isinstance(body, dict) and "message" in body else body
+            msg = body.get("message") if isinstance(body, dict) and body.get("message") is not None else body
             if isinstance(msg, dict):
-                outputs.append({"role": msg.get("role") or "assistant", **msg})
+                entry = {**msg, "role": msg.get("role") or "assistant"}
+                if tool_calls and "tool_calls" not in entry:
+                    entry["tool_calls"] = tool_calls
+                outputs.append(entry)
             elif msg not in (None, ""):
-                outputs.append({"role": "assistant", "content": msg})
+                entry = {"role": "assistant", "content": msg}
+                if tool_calls:
+                    entry["tool_calls"] = tool_calls
+                outputs.append(entry)
+            elif tool_calls:
+                outputs.append({"role": "assistant", "tool_calls": tool_calls})
             continue
         role = str(a.get("role") or _ROLE_EVENTS[name])
         if isinstance(body, dict):
-            inputs.append({"role": body.get("role") or role, **body})
+            entry = {**body, "role": body.get("role") or role}
+            if tool_calls and "tool_calls" not in entry:
+                entry["tool_calls"] = tool_calls
+            inputs.append(entry)
         elif body not in (None, ""):
-            inputs.append({"role": role, "content": body})
+            entry = {"role": role, "content": body}
+            if tool_calls:
+                entry["tool_calls"] = tool_calls
+            inputs.append(entry)
+        elif tool_calls:
+            inputs.append({"role": role, "tool_calls": tool_calls})
     return (inputs or None), (outputs or None)
