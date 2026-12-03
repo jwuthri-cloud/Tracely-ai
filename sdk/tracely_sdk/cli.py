@@ -25,6 +25,7 @@ import os
 import re
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from tracely_sdk.export import download_export
@@ -418,7 +419,8 @@ class GitHub:
         )
         try:
             with urllib.request.urlopen(req, timeout=_HTTP_TIMEOUT_S) as r:
-                return json.load(r) if r.length != 0 else {}
+                raw = r.read()
+                return json.loads(raw) if raw.strip() else {}
         except urllib.error.HTTPError as e:
             print(f"github {method} {path} -> {e.code}: {e.read().decode()[:300]}")
             return None
@@ -603,7 +605,7 @@ def start_simulation(
     return _post_json(f"{api.rstrip('/')}/api/gate/simulate", key, body)
 
 
-def poll_gate(api: str, key: str, gate_id: str, timeout: int, quiet: bool = False) -> dict:
+def poll_gate(api: str, key: str, gate_id: str, timeout: float, quiet: bool = False) -> dict:
     """Block until the gate finishes, or raise TimeoutError.
 
     A simulated gate drives real conversations against the customer's agent and then waits on the
@@ -613,17 +615,21 @@ def poll_gate(api: str, key: str, gate_id: str, timeout: int, quiet: bool = Fals
     """
     import time
 
-    url = f"{api.rstrip('/')}/api/gates/{gate_id}"
-    deadline = time.time() + timeout
-    waited = 0
-    while time.time() < deadline:
+    url = f"{api.rstrip('/')}/api/gates/{urllib.parse.quote(gate_id, safe='')}"
+    deadline = time.time() + max(0.0, timeout)
+    waited = 0.0
+    while True:
         data = _get_json(url, key)
         if data.get("finished_at"):
             return data
-        if not quiet and waited and waited % 30 == 0:
-            print(f"  … still running ({waited}s)")
-        time.sleep(5)
-        waited += 5
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            break
+        if not quiet and waited and int(waited) % 30 == 0:
+            print(f"  … still running ({int(waited)}s)")
+        sleep_for = min(5.0, remaining)
+        time.sleep(sleep_for)
+        waited += sleep_for
     raise TimeoutError(f"gate {gate_id} did not finish within {timeout}s")
 
 
@@ -721,7 +727,7 @@ def cmd_simulate(args: argparse.Namespace) -> int:
     deadline = time.time() + args.timeout
     for agent, gate_id in started:
         try:
-            results.append(poll_gate(api, key, gate_id, int(max(0, deadline - time.time()))))
+            results.append(poll_gate(api, key, gate_id, max(0.0, deadline - time.time())))
         except TimeoutError:
             results.append(_errored(agent, f"gate {gate_id[:8]} did not finish in {args.timeout}s"))
         except (urllib.error.HTTPError, urllib.error.URLError) as e:
@@ -787,11 +793,12 @@ def _wait_for_run_traces(api: str, key: str, agent: str, run_id: str, expected: 
 
     deadline = time.time() + timeout
     seen = 0
+    query = urllib.parse.urlencode({"agent": agent, "run_id": run_id})
     while time.time() < deadline:
         try:
             seen = len(
                 _get_json(
-                    f"{api.rstrip('/')}/api/gate/run-traces?agent={agent}&run_id={run_id}", key
+                    f"{api.rstrip('/')}/api/gate/run-traces?{query}", key
                 ).get("trace_ids", [])
             )
         except Exception:
@@ -812,7 +819,8 @@ def _wait_for_traces(api: str, key: str, trace_ids: list[str], timeout: int = 45
     while pending and time.time() < deadline:
         for tid in list(pending):
             try:
-                if _get_json(f"{api.rstrip('/')}/api/traces/{tid}", key).get("spans"):
+                encoded_tid = urllib.parse.quote(tid, safe="")
+                if _get_json(f"{api.rstrip('/')}/api/traces/{encoded_tid}", key).get("spans"):
                     pending.discard(tid)
             except Exception:
                 pass
@@ -862,10 +870,14 @@ def cmd_replay(args: argparse.Namespace) -> int:
         return 2
 
     try:
-        suite = _get_json(f"{api.rstrip('/')}/api/gate/suite?agent={agent}", key)
+        suite_query = urllib.parse.urlencode({"agent": agent})
+        suite = _get_json(f"{api.rstrip('/')}/api/gate/suite?{suite_query}", key)
     except urllib.error.HTTPError as e:
         detail = e.read().decode()[:200]
         print(f"replay error: {e.code} {detail}{_auth_hint(api, key) if e.code == 401 else ''}")
+        return 2
+    except urllib.error.URLError as e:
+        print(f"replay error: cannot reach Tracely at {api}: {e.reason}")
         return 2
     cases = suite.get("cases", [])
     only = getattr(args, "case", None)
@@ -958,11 +970,19 @@ def cmd_replay(args: argparse.Namespace) -> int:
     if args.pr is not None:
         pr = args.pr
     # explicit pairing for the entrypoint path; digest matching WITHIN this run for --cmd
-    data = trigger_gate(
-        api, key, agent, args.env, sha or "", pr, candidates=pairings or None,
-        run_id=run_id, failed=failed or None, execution_mode=execution_mode,
-        case_ids=[c["id"] for c in cases] if only else None,
-    )
+    try:
+        data = trigger_gate(
+            api, key, agent, args.env, sha or "", pr, candidates=pairings or None,
+            run_id=run_id, failed=failed or None, execution_mode=execution_mode,
+            case_ids=[c["id"] for c in cases] if only else None,
+        )
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode()[:300]
+        print(f"gate error: {e.code} {detail}{_auth_hint(api, key) if e.code == 401 else ''}")
+        return 2
+    except urllib.error.URLError as e:
+        print(f"gate error: cannot reach Tracely at {api}: {e.reason}")
+        return 2
 
     render_console(data, sha)
     write_step_summary(render_markdown(data, web_url, sha))
@@ -977,16 +997,27 @@ def cmd_export(args: argparse.Namespace) -> int:
     keeping stdout pure NDJSON either way.
     """
     api, key, _, _ = _conn(args)
-    written = download_export(
-        args.out or sys.stdout.buffer,
-        api=api,
-        key=key,
-        limit=args.limit,
-        from_ts=args.from_ts,
-        to_ts=args.to_ts,
-        evals=args.evals,
-        meta=args.meta,
-    )
+    try:
+        written = download_export(
+            args.out or sys.stdout.buffer,
+            api=api,
+            key=key,
+            limit=args.limit,
+            from_ts=args.from_ts,
+            to_ts=args.to_ts,
+            evals=args.evals,
+            meta=args.meta,
+        )
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode()[:300]
+        print(
+            f"export error: {e.code} {detail}{_auth_hint(api, key) if e.code == 401 else ''}",
+            file=sys.stderr,
+        )
+        return 2
+    except urllib.error.URLError as e:
+        print(f"export error: cannot reach Tracely at {api}: {e.reason}", file=sys.stderr)
+        return 2
     if args.out:
         print(f"wrote {args.out} ({written} bytes)", file=sys.stderr)
     return 0
