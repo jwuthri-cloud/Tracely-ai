@@ -12,6 +12,22 @@ from dataclasses import dataclass, field
 from typing import Any
 
 
+def validate_fixture_bundle(data: Any) -> dict:
+    """Validate decoded fixture bundle wire shape (v1 dict-of-outputs or v2 list-of-call-dicts)."""
+    if not isinstance(data, dict):
+        raise ValueError("fixture bundle is not a JSON object")
+    for kind in ("tools", "llm"):
+        section = data.get(kind)
+        if section is None:
+            continue
+        if isinstance(section, list):
+            if any(not isinstance(entry, dict) for entry in section):
+                raise ValueError(f"fixture bundle {kind!r} entries must be JSON objects")
+        elif not isinstance(section, dict):
+            raise ValueError(f"fixture bundle {kind!r} must be a list or JSON object")
+    return data
+
+
 @dataclass(frozen=True, slots=True)
 class FixtureCall:
     name: str  # tool name OR model id (for LLM calls)
@@ -36,7 +52,7 @@ class FixtureBundle:
         tools: list[FixtureCall] = []
         llm: list[FixtureCall] = []
         for s in spans:
-            err = s.get("status_message") if s.get("level") == "ERROR" else None
+            err = (s.get("status_message") or "error") if s.get("level") == "ERROR" else None
             if s.get("type") == "TOOL":
                 tools.append(FixtureCall(
                     name=s.get("name") or "",
@@ -47,7 +63,7 @@ class FixtureBundle:
                 ))
             elif s.get("type") == "GENERATION":
                 llm.append(FixtureCall(
-                    name=s.get("name") or "",
+                    name=s.get("model_id") or s.get("name") or "",
                     args=s.get("input"),
                     output=s.get("output"),
                     error=err,
@@ -92,6 +108,4 @@ class FixtureBundle:
             data = json.loads(raw)
         except (ValueError, TypeError) as e:
             raise ValueError(f"fixture bundle is not valid JSON: {e}") from e
-        if not isinstance(data, dict):
-            raise ValueError("fixture bundle is not a JSON object")
-        return data
+        return validate_fixture_bundle(data)
