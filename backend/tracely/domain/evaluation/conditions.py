@@ -27,6 +27,7 @@ result over (`evaluation_service._inject_dependencies`). The payload each condit
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 FIELDS = ("verdict", "label", "value")
@@ -48,7 +49,7 @@ def validate(run_if: Any) -> str | None:
         return f"run_if takes at most {MAX_CONDITIONS} conditions"
     for i, c in enumerate(run_if):
         where = f"run_if[{i}]"
-        if not isinstance(c, dict) or not str(c.get("column") or "").strip():
+        if not isinstance(c, dict) or not isinstance(c.get("column"), str) or not c["column"].strip():
             return f"{where} needs `column`: the score_name of the column it reads"
         field, op = c.get("field"), c.get("op")
         if field not in FIELDS:
@@ -57,15 +58,15 @@ def validate(run_if: Any) -> str | None:
             if op not in NUM_OPS:
                 return f"{where}: a value condition's op must be one of {list(NUM_OPS)}"
             v = c.get("value")
-            if not isinstance(v, (int, float)) or isinstance(v, bool):
-                return f"{where}.value must be a number"
+            if not isinstance(v, (int, float)) or isinstance(v, bool) or not math.isfinite(v):
+                return f"{where}.value must be a number (finite)"
         else:
             if op not in SET_OPS:
                 return f"{where}: a {field} condition's op must be one of {list(SET_OPS)}"
             values = c.get("values")
-            if not isinstance(values, list) or not values or not all(isinstance(x, str) and x for x in values):
+            if not isinstance(values, list) or not values or not all(isinstance(x, str) and x.strip() for x in values):
                 return f"{where}.values must be a non-empty list of strings"
-            if field == "verdict" and any(v.upper() not in VERDICTS for v in values):
+            if field == "verdict" and any(v.strip().upper() not in VERDICTS for v in values):
                 return f"{where}.values for a verdict condition are drawn from {list(VERDICTS)}"
     return None
 
@@ -74,7 +75,13 @@ def columns(run_if: Any) -> list[str]:
     """The score_names a `run_if` reads — each must run first (`depends_on`)."""
     if not isinstance(run_if, list):
         return []
-    return list(dict.fromkeys(str(c["column"]) for c in run_if if isinstance(c, dict) and c.get("column")))
+    return list(
+        dict.fromkeys(
+            c["column"].strip()
+            for c in run_if
+            if isinstance(c, dict) and isinstance(c.get("column"), str) and c["column"].strip()
+        )
+    )
 
 
 def _labels(payload: dict) -> list[str]:
@@ -92,18 +99,28 @@ def _labels(payload: dict) -> list[str]:
 def _one(cond: dict, payload: dict) -> tuple[bool, str]:
     field, op = cond["field"], cond["op"]
     if field == "verdict":
-        actual = str(payload.get("verdict") or "NONE").upper()
-        wanted = {v.upper() for v in cond["values"]}
+        raw_verdict = payload.get("verdict")
+        actual = (
+            raw_verdict.strip().upper()
+            if isinstance(raw_verdict, str) and raw_verdict.strip()
+            else "NONE"
+        )
+        wanted = {v.strip().upper() for v in cond["values"]}
         hit = actual in wanted
         return (hit if op == "in" else not hit), actual
     if field == "label":
         got = _labels(payload)
         hit = bool(set(got) & set(cond["values"]))
         return (hit if op == "in" else not hit), ", ".join(got) or "none"
-    v = payload.get("value", payload.get("score"))
-    if not isinstance(v, (int, float)) or isinstance(v, bool):
+    v = payload.get("value")
+    if v is None:
+        v = payload.get("score")
+    if not isinstance(v, (int, float)) or isinstance(v, bool) or not math.isfinite(v):
         return False, "no value"
-    t = float(cond["value"])
+    raw_t = cond.get("value")
+    if not isinstance(raw_t, (int, float)) or isinstance(raw_t, bool) or not math.isfinite(raw_t):
+        return False, f"{float(v):g}"
+    t = float(raw_t)
     ok = {"gte": v >= t, "gt": v > t, "lte": v <= t, "lt": v < t}[op]
     return ok, f"{float(v):g}"
 
@@ -116,7 +133,8 @@ def evaluate(run_if: Any, deps: dict[str, Any]) -> tuple[bool, str]:
     if not run_if:
         return True, ""
     for cond in run_if:
-        name = str(cond.get("column"))
+        raw_name = cond.get("column")
+        name = raw_name.strip() if isinstance(raw_name, str) else str(raw_name)
         raw = deps.get(name)
         payloads = [p for p in (raw if isinstance(raw, list) else [raw]) if isinstance(p, dict)]
         if not payloads:

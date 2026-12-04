@@ -33,6 +33,7 @@ item happened to be long.
 from __future__ import annotations
 
 import json
+import math
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, create_model
@@ -53,9 +54,13 @@ def _output_type(config: dict) -> str:
     return str(config.get("output_type") or "").lower()
 
 
-def _labels(config: dict) -> list[str]:
+def _criteria_items(config: dict) -> list[tuple[str, Any]]:
     crit = config.get("criteria")
-    return [str(k) for k in crit] if isinstance(crit, dict) else []
+    return [(str(k).strip(), v) for k, v in crit.items()] if isinstance(crit, dict) else []
+
+
+def _labels(config: dict) -> list[str]:
+    return [lb for lb, _ in _criteria_items(config)]
 
 
 def _desc(v: Any) -> Any:
@@ -88,16 +93,19 @@ def validate(config: dict) -> str | None:
         return None
     if not isinstance(crit, dict):
         return 'criteria must map each label to a description (or null), e.g. {"billing": "Payments, refunds"}'
-    labels = [k.strip() for k in _labels(config)]
+    labels = _labels(config)
     cap = MAX_MULTICLASS_LABELS if ot == MULTICLASS else MAX_MULTILABEL_LABELS
     if not 2 <= len(labels) <= cap:
         return f"{ot} needs between 2 and {cap} labels (got {len(labels)})"
     if any(not lb for lb in labels) or len(set(labels)) != len(labels):
         return "label names must be non-empty and unique"
-    fail = config.get("fail_options") or []
-    if not isinstance(fail, list) or any(str(f) not in labels for f in fail):
+    raw_fail = config.get("fail_options")
+    fail = [] if raw_fail is None else raw_fail
+    if not isinstance(fail, list) or any(
+        not isinstance(f, str) or f.strip() not in labels for f in fail
+    ):
         return f"fail_options must be a subset of the labels: {', '.join(labels)}"
-    if ot == MULTICLASS and len(set(map(str, fail))) == len(labels):
+    if ot == MULTICLASS and len({f.strip() for f in fail}) == len(labels):
         return "fail_options cannot contain every label — every answer would FAIL"
     return None
 
@@ -116,16 +124,17 @@ def build_questions(config: dict) -> dict[str, dict[str, Any]]:
                 "criteria": {"true": str(crit["true"]), "false": str(crit["false"])},
             }
         }
+    items = _criteria_items(config)
     if ot == MULTICLASS:
         return {
             "q": {
                 "type": "choice",
                 "instructions": question,
-                "criteria": {str(k): _desc(v) for k, v in crit.items()},
+                "criteria": {lb: _desc(v) for lb, v in items},
             }
         }
     out: dict[str, dict[str, Any]] = {}
-    for i, (label, desc) in enumerate(crit.items()):
+    for i, (label, desc) in enumerate(items):
         meaning = desc if isinstance(desc, str) and desc.strip() else f"`{label}` applies"
         out[f"l{i}"] = {
             "type": "noul",
@@ -149,8 +158,13 @@ def answer_fields(config: dict, answers: dict[str, dict]) -> dict[str, Any]:
     `(verdict, data_type, value, string_value, comment)`. Shared by the decision call and the LLM
     fallback."""
     ot = _output_type(config)
-    fail = {str(f) for f in (config.get("fail_options") or [])}
-    thr = float(config.get("threshold", DEFAULT_THRESHOLD))
+    fail = {
+        f.strip()
+        for f in (config.get("fail_options") or [])
+        if isinstance(f, str) and f.strip()
+    }
+    raw_thr = config.get("threshold")
+    thr = DEFAULT_THRESHOLD if raw_thr is None else float(raw_thr)
     if ot == BINARY:
         p = _unit((answers.get("q") or {}).get("noul"))
         want_yes = str(config.get("pass_when") or "yes") == "yes"
@@ -168,15 +182,20 @@ def answer_fields(config: dict, answers: dict[str, dict]) -> dict[str, Any]:
     # eval recording, one click away in the cell.
     if ot == MULTICLASS:
         a = answers.get("q") or {}
-        label = str(a.get("choice") or "")
+        label = str(a.get("choice") or "").strip()
         conf = a.get("confidence")
-        comment = label + (
-            f" (confidence {float(conf):.2f})" if isinstance(conf, (int, float)) else ""
+        conf_val = (
+            _unit(conf)
+            if isinstance(conf, (int, float))
+            and not isinstance(conf, bool)
+            and math.isfinite(conf)
+            else None
         )
+        comment = label + (f" (confidence {conf_val:.2f})" if conf_val is not None else "")
         return {
             "verdict": ("FAIL" if label in fail else "PASS") if fail else "",
             "data_type": "CATEGORICAL",
-            "value": _unit(conf) if isinstance(conf, (int, float)) else None,
+            "value": conf_val,
             "string_value": label,
             "comment": comment,
         }
@@ -196,10 +215,15 @@ def answer_fields(config: dict, answers: dict[str, dict]) -> dict[str, Any]:
 
 
 def _unit(v: Any) -> float:
+    if isinstance(v, bool):
+        return 0.0
     try:
-        return min(max(float(v), 0.0), 1.0)
+        x = float(v)
     except (TypeError, ValueError):
         return 0.0
+    if not math.isfinite(x):
+        return 0.0
+    return min(max(x, 0.0), 1.0)
 
 
 # ── LLM fallback: the same questions, the same answer space ──────────────────
@@ -226,7 +250,7 @@ def fallback_system_prompt(config: dict) -> str:
     lines.append("Labels:")
     lines += [
         f"- {k}" + (f": {v if isinstance(v, str) else json.dumps(v)}" if _desc(v) else "")
-        for k, v in crit.items()
+        for k, v in _criteria_items(config)
     ]
     if ot == MULTICLASS:
         lines.append("Return the single best label and your confidence (0..1).")
@@ -255,10 +279,8 @@ def fallback_schema(config: dict) -> type[BaseModel]:
     # One probability per label — the same answer Jev gives (a `noul` each), so the column's
     # threshold means the same thing whichever model graded the item. Field names are positional
     # (`l0`, `l1`, …; label names need not be identifiers); the description carries the label.
-    crit = config.get("criteria") or {}
     fields: dict[str, Any] = {}
-    for i, lb in enumerate(_labels(config)):
-        desc = crit.get(lb)
+    for i, (lb, desc) in enumerate(_criteria_items(config)):
         extra = f" ({desc})" if isinstance(desc, str) and desc.strip() else ""
         fields[f"l{i}"] = (
             float,

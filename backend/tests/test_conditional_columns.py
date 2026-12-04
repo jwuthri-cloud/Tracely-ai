@@ -186,3 +186,49 @@ def test_jev_intent_gates_an_llm_explanation_end_to_end(monkeypatch):
     seen.clear()
     results = {r.name or "": r for r in svc._dispatch_specs([explain, intent], _ctx([_span()]))}
     assert seen == [] and results["explain"].string_value == "Not run"
+
+
+def test_value_condition_falls_back_to_score_when_value_is_none():
+    cond = [{"column": "c", "field": "value", "op": "gte", "value": 0.5}]
+    ok, _ = conditions.evaluate(cond, {"c": {"value": None, "score": 0.8}})
+    assert ok is True
+
+
+def test_value_condition_rejects_non_finite_values_and_thresholds():
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        assert "must be a number" in (
+            conditions.validate([{"column": "c", "field": "value", "op": "gt", "value": bad}]) or ""
+        )
+        ok, why = conditions.evaluate(
+            [{"column": "c", "field": "value", "op": "gte", "value": 0.5}],
+            {"c": {"value": bad}},
+        )
+        assert not ok and "no value" in why
+        ok_thr, _ = conditions.evaluate(
+            [{"column": "c", "field": "value", "op": "gte", "value": bad}],
+            {"c": {"value": 0.9}},
+        )
+        assert not ok_thr
+    ok_bool_thr, _ = conditions.evaluate(
+        [{"column": "c", "field": "value", "op": "gte", "value": True}],
+        {"c": {"value": 1.0}},
+    )
+    assert not ok_bool_thr
+
+
+def test_validation_and_columns_reject_whitespace_and_non_string_names():
+    assert "needs `column`" in (
+        conditions.validate([{"column": 123, "field": "label", "op": "in", "values": ["x"]}]) or ""
+    )
+    assert "non-empty list of strings" in (
+        conditions.validate([{"column": "c", "field": "label", "op": "in", "values": ["   "]}])
+        or ""
+    )
+    assert conditions.columns([{"column": " intent "}, {"column": "   "}, {"column": 123}]) == [
+        "intent"
+    ]
+    ok, _ = conditions.evaluate(
+        [{"column": " intent ", "field": "verdict", "op": "in", "values": ["NONE"]}],
+        {"intent": {"verdict": "   "}},
+    )
+    assert ok is True
