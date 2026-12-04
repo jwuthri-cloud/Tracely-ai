@@ -140,7 +140,33 @@ def test_artifact_never_invents_an_empty_input():
                            match_mode="superset", evaluators={}, provenance={})
 
 
-@pytest.mark.parametrize("raw", [b"", b"nope", b"[]", b'{"input": "x"}', b'{"input": "x", "fixtures": {}, "format_version": 99}'])
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b"",
+        b"nope",
+        b"[]",
+        b'{"input": "x"}',
+        b'{"input": "x", "fixtures": {}, "format_version": 99}',
+        b'{"input": "x", "fixtures": null}',
+        b'{"input": "x", "fixtures": []}',
+        b'{"input": null, "fixtures": {}}',
+        b'{"input": "", "fixtures": {}}',
+        b'{"input": {"type": "text", "value": ""}, "fixtures": {}}',
+        b'{"input": {"type": "text", "value": null}, "fixtures": {}}',
+        b'{"input": 123, "fixtures": {}}',
+        b'{"input": "x", "fixtures": {}, "format_version": null}',
+        b'{"input": "x", "fixtures": {}, "format_version": true}',
+        b'{"input": "x", "fixtures": {}, "format_version": 0}',
+        b'{"input": "x", "fixtures": {}, "format_version": "1"}',
+        b'{"input": "x", "fixtures": {}, "case_version": null}',
+        b'{"input": "x", "fixtures": {}, "case_version": false}',
+        b'{"input": "x", "fixtures": {}, "case_version": 0}',
+        b'{"input": "x", "fixtures": {}, "expectations": []}',
+        b'{"input": "x", "fixtures": {}, "provenance": "bad"}',
+        b'{"input": "x", "fixtures": {}, "execution": "recorded"}',
+    ],
+)
 def test_artifact_decode_is_strict(raw):
     with pytest.raises(ValueError):
         CaseArtifact.decode(raw)

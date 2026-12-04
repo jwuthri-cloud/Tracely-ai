@@ -14,9 +14,42 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
+from tracely.domain.regression.fixtures import validate_fixture_bundle
+
 FORMAT_VERSION = 1
 # The one execution mode a stored artifact supports today: the recorded tool/LLM bundle.
 SUPPORTED_MODE = "recorded"
+
+
+def _positive_int(d: dict[str, Any], key: str, default: int) -> int:
+    if key not in d:
+        return default
+    val = d[key]
+    if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+        raise ValueError(f"case artifact {key} must be a positive integer")
+    return val
+
+
+def _dict_field(d: dict[str, Any], key: str, default: dict[str, Any]) -> dict[str, Any]:
+    if key not in d or d[key] is None:
+        return dict(default)
+    val = d[key]
+    if not isinstance(val, dict):
+        raise ValueError(f"case artifact field {key!r} must be a JSON object")
+    return val
+
+
+def _decode_input(raw_input: Any) -> dict[str, Any]:
+    if isinstance(raw_input, str):
+        if not raw_input:
+            raise ValueError("case artifact has no executable input")
+        return {"type": "text", "value": raw_input}
+    if isinstance(raw_input, dict):
+        val = raw_input.get("value")
+        if not isinstance(val, str) or not val:
+            raise ValueError("case artifact has no executable input")
+        return raw_input
+    raise ValueError("case artifact has no executable input")
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,21 +139,25 @@ class CaseArtifact:
             raise ValueError(f"case artifact is not valid JSON: {e}") from e
         if not isinstance(d, dict) or "input" not in d or "fixtures" not in d:
             raise ValueError("case artifact has the wrong shape")
-        if int(d.get("format_version", 0)) > FORMAT_VERSION:
+        fmt_version = _positive_int(d, "format_version", FORMAT_VERSION)
+        if fmt_version > FORMAT_VERSION:
             raise ValueError(
-                f"case artifact format {d.get('format_version')} is newer than this server ({FORMAT_VERSION})"
+                f"case artifact format {fmt_version} is newer than this server ({FORMAT_VERSION})"
             )
+        case_version = _positive_int(d, "case_version", 1)
+        decoded_input = _decode_input(d["input"])
+        decoded_fixtures = validate_fixture_bundle(d["fixtures"])
         return cls(
             case_id=str(d.get("case_id", "")),
-            case_version=int(d.get("case_version", 1)),
-            input=d["input"] if isinstance(d["input"], dict) else {"type": "text", "value": str(d["input"])},
-            fixtures=d["fixtures"] if isinstance(d["fixtures"], dict) else {},
-            expectations=d.get("expectations") or {},
-            evaluators=d.get("evaluators") or {},
-            provenance=d.get("provenance") or {},
-            initial_state=d.get("initial_state") or {},
-            execution=d.get("execution") or {"mode": SUPPORTED_MODE},
-            format_version=int(d.get("format_version", FORMAT_VERSION)),
+            case_version=case_version,
+            input=decoded_input,
+            fixtures=decoded_fixtures,
+            expectations=_dict_field(d, "expectations", {}),
+            evaluators=_dict_field(d, "evaluators", {}),
+            provenance=_dict_field(d, "provenance", {}),
+            initial_state=_dict_field(d, "initial_state", {}),
+            execution=_dict_field(d, "execution", {"mode": SUPPORTED_MODE}),
+            format_version=fmt_version,
         )
 
 

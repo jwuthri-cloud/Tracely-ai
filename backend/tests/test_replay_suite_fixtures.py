@@ -82,7 +82,18 @@ def test_case_without_recording_is_flagged(db, monkeypatch):
     assert row["fixtures"] is None and "no fixture bundle" in row["fixture_error"]
 
 
-@pytest.mark.parametrize("raw", [b"", b"not json", b"[1,2]"])
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b"",
+        b"not json",
+        b"[1,2]",
+        b'{"version": 2, "tools": "bad", "llm": []}',
+        b'{"version": 2, "tools": [], "llm": 123}',
+        b'{"version": 2, "tools": ["not-a-dict"], "llm": []}',
+        b'{"version": 2, "tools": [], "llm": [null]}',
+    ],
+)
 def test_decode_rejects_garbage(raw):
     with pytest.raises(ValueError):
         FixtureBundle.decode(raw)
@@ -91,3 +102,51 @@ def test_decode_rejects_garbage(raw):
 def test_decode_round_trips():
     b = FixtureBundle.capture([{"type": "TOOL", "name": "t", "input": '{"a": 1}', "output": "o"}])
     assert FixtureBundle.decode(b.encode())["tools"][0]["args"] == '{"a": 1}'
+
+
+def test_capture_uses_generation_model_id_and_preserves_empty_error_status():
+    spans = [
+        {
+            "type": "GENERATION",
+            "name": "chat.completions",
+            "model_id": "gpt-4o",
+            "input": "hi",
+            "output": "hello",
+            "level": "DEFAULT",
+            "status_message": "",
+        },
+        {
+            "type": "GENERATION",
+            "name": "fallback-model",
+            "model_id": "",
+            "input": "retry",
+            "output": None,
+            "level": "ERROR",
+            "status_message": "",
+        },
+        {
+            "type": "TOOL",
+            "name": "charge",
+            "input": '{"amount": 10}',
+            "output": None,
+            "level": "ERROR",
+            "status_message": None,
+            "tool_call_id": "tc_1",
+        },
+        {
+            "type": "TOOL",
+            "name": "lookup",
+            "input": '{"id": 1}',
+            "output": None,
+            "level": "ERROR",
+            "status_message": "timeout",
+            "tool_call_id": "tc_2",
+        },
+    ]
+    wire = FixtureBundle.capture(spans).to_dict()
+    assert wire["llm"][0]["model"] == "gpt-4o"
+    assert wire["llm"][0]["error"] is None
+    assert wire["llm"][1]["model"] == "fallback-model"
+    assert wire["llm"][1]["error"] == "error"
+    assert wire["tools"][0]["error"] == "error"
+    assert wire["tools"][1]["error"] == "timeout"
