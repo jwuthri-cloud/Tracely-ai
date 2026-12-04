@@ -533,3 +533,54 @@ def test_recording_carries_request_and_answer(monkeypatch):
     assert json.loads(kw["input"])["questions"]["q"]["type"] == "noul"
     assert json.loads(kw["output"]) == {"q": {"type": "noul", "noul": 0.6}}
     assert kw["tokens"]["input_tokens"] == 300
+
+
+def test_unit_and_answer_fields_reject_nan_inf_and_bool():
+    assert decision._unit(float("nan")) == 0.0
+    assert decision._unit(float("inf")) == 0.0
+    assert decision._unit(float("-inf")) == 0.0
+    assert decision._unit(True) == 0.0
+
+    binary = decision.answer_fields(NOUL, {"q": {"noul": float("nan")}})
+    assert binary["value"] == 0.0
+    assert "nan" not in binary["comment"]
+
+    for bad_conf in (True, False, float("nan"), float("inf"), float("-inf")):
+        mc = decision.answer_fields(CHOICE, {"q": {"choice": "ok", "confidence": bad_conf}})
+        assert mc["value"] is None
+        assert "confidence" not in mc["comment"]
+
+    clamped = decision.answer_fields(CHOICE, {"q": {"choice": "ok", "confidence": 1.5}})
+    assert clamped["value"] == 1.0
+    assert clamped["comment"] == "ok (confidence 1.00)"
+
+
+def test_decision_label_whitespace_parity_and_fail_options_validation():
+    ml_cfg = {
+        **MULTILABEL,
+        "criteria": {" refund ": "Money back", "other": None},
+        "fail_options": ["refund"],
+    }
+    assert decision.validate(ml_cfg) is None
+    questions = decision.build_questions(ml_cfg)
+    assert "`refund`" in questions["l0"]["instructions"]
+    assert questions["l0"]["criteria"]["true"] == "Money back"
+    ml_res = decision.answer_fields(ml_cfg, {"l0": {"noul": 0.9}, "l1": {"noul": 0.1}})
+    assert ml_res["verdict"] == "FAIL"
+    assert ml_res["string_value"] == "refund"
+    schema = decision.fallback_schema(ml_cfg)
+    assert "Money back" in (schema.model_fields["l0"].description or "")
+
+    mc_cfg = {
+        **CHOICE,
+        "criteria": {" refund ": "Money back", "ok": "Fine"},
+        "fail_options": [" refund "],
+    }
+    assert decision.validate(mc_cfg) is None
+    assert "refund" in decision.build_questions(mc_cfg)["q"]["criteria"]
+    mc_res = decision.answer_fields(mc_cfg, {"q": {"choice": " refund ", "confidence": 0.8}})
+    assert mc_res["verdict"] == "FAIL"
+    assert mc_res["string_value"] == "refund"
+
+    for bad_fail in ("", 0, False, [None], [123]):
+        assert "subset" in (decision.validate({**CHOICE, "fail_options": bad_fail}) or "")
