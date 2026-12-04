@@ -75,6 +75,27 @@ def test_harmless_alternative_path_passes_when_allowed():
     assert evaluate_assertions({**a, "match_mode": "strict"}, "strict", alt)[0] == "FAIL"
 
 
+def test_check_tool_args_distinguishes_booleans_from_numbers():
+    bool_pred = [{"tool": "charge", "key": "dry_run", "equals": True}]
+    int_pred = [{"tool": "charge", "key": "amount", "equals": 0}]
+    nested_pred = [{"tool": "charge", "key": "flags", "equals": [True, {"retry": 0}]}]
+
+    with_int = build_trajectory(_run(("charge", '{"dry_run": 1, "amount": false, "flags": [1, {"retry": false}]}')))
+    with_exact = build_trajectory(_run(("charge", '{"dry_run": true, "amount": 0, "flags": [true, {"retry": 0}]}')))
+
+    assert len(check_tool_args(bool_pred, with_int)) == 1
+    assert len(check_tool_args(int_pred, with_int)) == 1
+    assert len(check_tool_args(nested_pred, with_int)) == 1
+    assert check_tool_args(bool_pred + int_pred + nested_pred, with_exact) == []
+
+
+def test_max_tool_calls_ignores_boolean_limits():
+    a = {"required_tools": ["lookup"], "max_tool_calls": {"lookup": False}}
+    traj = build_trajectory(_run(("lookup", "{}")))
+    verdict, detail = evaluate_assertions(a, "superset", traj)
+    assert verdict == "PASS" and detail["count_violations"] == []
+
+
 # ── compare ───────────────────────────────────────────────────────────────────
 
 
