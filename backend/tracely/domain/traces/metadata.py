@@ -14,8 +14,11 @@ def parse_thread_meta(raw: str | None) -> dict[str, str]:
     if not raw:
         return meta
     try:
-        for k, v in json.loads(raw).items():
-            meta[k[len(_META_PREFIX):] if k.startswith(_META_PREFIX) else k] = v
+        parsed = json.loads(raw)
     except (ValueError, TypeError):
-        pass
+        return meta
+    if not isinstance(parsed, dict):
+        return meta
+    for k, v in parsed.items():
+        meta[k[len(_META_PREFIX):] if k.startswith(_META_PREFIX) else k] = v
     return meta
