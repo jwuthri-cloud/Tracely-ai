@@ -145,3 +145,63 @@ def test_ops_rows_flow_through_the_matrix():
     m = st.build_matrix(rows)
     assert m["ops.latency_ms"]["t1"] == 200.0
     assert m["ops.turns"]["t1"] == 2.0
+
+
+def test_metric_stats_skips_empty_and_non_finite_metrics():
+    m = {
+        "empty": {},
+        "only_bad": {"c1": float("nan"), "c2": float("inf")},
+        "ok": {"c1": 1.0, "c2": 3.0, "c3": float("nan")},
+    }
+    stats = st.metric_stats(m)
+    assert [s["metric"] for s in stats] == ["ok"]
+    assert stats[0]["n"] == 2 and stats[0]["mean"] == 2.0
+
+
+def test_spearman_and_zscore_ignore_non_finite_and_bool_entries():
+    m = {
+        "a": {"c1": 1.0, "c2": 2.0, "c3": 3.0, "c4": float("nan"), "c5": True},
+        "b": {"c1": 1.0, "c2": 2.0, "c3": 3.0, "c4": 4.0, "c5": 5.0},
+    }
+    corr = st.spearman_correlations(m)
+    assert len(corr) == 1
+    assert corr[0]["coefficient"] == 1.0 and corr[0]["n"] == 3
+
+    outlier_matrix = {
+        "x": {
+            "c1": 0.1, "c2": 0.2, "c3": 0.3, "c4": 0.4, "c5": 0.5,
+            "c6": 5.0, "c_nan": float("nan"), "c_inf": float("inf"),
+        }
+    }
+    outliers = st.zscore_outliers(outlier_matrix)
+    assert [o["conversation_id"] for o in outliers] == ["c6"]
+
+
+def test_zscore_and_stats_treat_constant_floats_as_zero_spread():
+    # IEEE 754: mean([0.3] * 10) != 0.3, so raw std() is ~5.55e-17 instead of 0.0.
+    const_vals = {f"c{i}": 0.3 for i in range(10)}
+    assert st.zscore_outliers({"const": const_vals}) == []
+    large_const = {f"c{i}": 1e16 + 2.0 for i in range(10)}
+    assert st.zscore_outliers({"large": large_const}) == []
+    stats = st.metric_stats({"const": const_vals})
+    assert stats[0]["std"] == 0.0
+
+
+def test_build_matrix_rejects_booleans_and_blank_keys():
+    rows = [
+        {"conversation_id": "c1", "metric_name": "m", "value": True},
+        {"conversation_id": "   ", "metric_name": "m", "value": 1.0},
+        {"conversation_id": "c1", "metric_name": "   ", "value": 1.0},
+        {"conversation_id": "c1", "metric_name": "m", "value": 0.75},
+    ]
+    assert st.build_matrix(rows) == {"m": {"c1": 0.75}}
+
+
+def test_mean_shifts_skips_malformed_or_non_finite_snapshots():
+    current = [{"metric": "x", "n": 5, "mean": 1.5, "std": 0.2, "min": 1.0, "max": 2.0}]
+    previous = [
+        "bad",
+        {"metric": "missing_mean", "n": 3},
+        {"metric": "x", "n": 4, "mean": float("nan")},
+    ]
+    assert st.mean_shifts(current, previous) == []  # type: ignore[arg-type]

@@ -57,20 +57,40 @@ def _spearman(x: list[float], y: list[float]) -> float:
     return _pearson(rx, ry)
 
 
+def _finite_float(value: object) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        f = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _finite_entries(conv_vals: dict[str, float]) -> dict[str, float]:
+    out: dict[str, float] = {}
+    for conv, raw in conv_vals.items():
+        val = _finite_float(raw)
+        if val is not None:
+            out[conv] = val
+    return out
+
+
 def spearman_correlations(matrix: Matrix) -> list[dict]:
     """Every metric pair sharing ≥ `MIN_CORR_POINTS` conversations, as
     `{metric_a, metric_b, coefficient, n}`, sorted by |coefficient| descending. Constant-valued
     pairs are dropped (coefficient 0 carries no signal)."""
-    metrics = sorted(matrix)
+    cleaned = {metric: _finite_entries(conv_vals) for metric, conv_vals in matrix.items()}
+    metrics = sorted(cleaned)
     out: list[dict] = []
     for i in range(len(metrics)):
         for j in range(i + 1, len(metrics)):
             ma, mb = metrics[i], metrics[j]
-            shared = sorted(set(matrix[ma]) & set(matrix[mb]))
+            shared = sorted(set(cleaned[ma]) & set(cleaned[mb]))
             if len(shared) < MIN_CORR_POINTS:
                 continue
-            xs = [matrix[ma][c] for c in shared]
-            ys = [matrix[mb][c] for c in shared]
+            xs = [cleaned[ma][c] for c in shared]
+            ys = [cleaned[mb][c] for c in shared]
             if len(set(xs)) < 2 or len(set(ys)) < 2:
                 continue  # one side constant → undefined correlation
             coef = _spearman(xs, ys)
@@ -105,15 +125,17 @@ def zscore_outliers(matrix: Matrix) -> list[dict]:
     largest |z| the conversation hit, sorted most-extreme first."""
     by_conv: dict[str, dict[str, float]] = {}
     for metric, conv_vals in matrix.items():
-        vals = list(conv_vals.values())
-        if len(vals) < MIN_OUTLIER_POINTS:
+        clean = _finite_entries(conv_vals)
+        if len(clean) < MIN_OUTLIER_POINTS:
             continue
-        arr = np.asarray(vals, dtype=float)
+        arr = np.asarray(list(clean.values()), dtype=float)
+        if float(arr.min()) == float(arr.max()):
+            continue
         mean = float(arr.mean())
         std = float(arr.std())
-        if std == 0.0:
+        if not math.isfinite(std) or std == 0.0:
             continue
-        for conv, v in conv_vals.items():
+        for conv, v in clean.items():
             z = (v - mean) / std
             if abs(z) > OUTLIER_Z:
                 by_conv.setdefault(conv, {})[metric] = round(z, 2)
@@ -148,16 +170,18 @@ def build_matrix(rows: list[dict]) -> Matrix:
     """
     buckets: dict[str, dict[str, list[float]]] = {}
     for r in rows:
-        val = r.get("value")
+        if not isinstance(r, dict):
+            continue
+        f = _finite_float(r.get("value"))
         conv = r.get("conversation_id")
         metric = r.get("metric_name")
-        if val is None or not conv or not metric:
-            continue
-        try:
-            f = float(val)
-        except (TypeError, ValueError):
-            continue
-        if math.isnan(f) or math.isinf(f):
+        if (
+            f is None
+            or not isinstance(conv, str)
+            or not conv.strip()
+            or not isinstance(metric, str)
+            or not metric.strip()
+        ):
             continue
         buckets.setdefault(metric, {}).setdefault(conv, []).append(f)
     return {
@@ -171,15 +195,21 @@ def metric_stats(matrix: Matrix) -> list[dict]:
     analysis so the next run can report how each metric MOVED (`mean_shifts`)."""
     out: list[dict] = []
     for metric in sorted(matrix):
-        arr = np.asarray(list(matrix[metric].values()), dtype=float)
+        clean = _finite_entries(matrix[metric])
+        if not clean:
+            continue
+        arr = np.asarray(list(clean.values()), dtype=float)
+        lo = float(arr.min())
+        hi = float(arr.max())
+        std = 0.0 if lo == hi else float(arr.std())
         out.append(
             {
                 "metric": metric,
                 "n": int(len(arr)),
                 "mean": round(float(arr.mean()), 4),
-                "std": round(float(arr.std()), 4),
-                "min": round(float(arr.min()), 4),
-                "max": round(float(arr.max()), 4),
+                "std": round(std, 4),
+                "min": round(lo, 4),
+                "max": round(hi, 4),
             }
         )
     return out
@@ -189,20 +219,46 @@ def mean_shifts(current: list[dict], previous: list[dict] | None) -> list[dict]:
     """How each metric's mean moved since the previous analysis: `{metric, prev_mean, mean,
     delta, n, prev_n}` for metrics present in BOTH snapshots, sorted by |delta| descending.
     A metric that appeared or disappeared is not a shift — it simply isn't listed."""
-    prev = {s["metric"]: s for s in previous or []}
+    prev: dict[str, tuple[float, int]] = {}
+    for s in previous or []:
+        if not isinstance(s, dict):
+            continue
+        metric = s.get("metric")
+        prev_mean = _finite_float(s.get("mean"))
+        prev_n = s.get("n")
+        if (
+            not isinstance(metric, str)
+            or not metric
+            or prev_mean is None
+            or isinstance(prev_n, bool)
+            or not isinstance(prev_n, int)
+        ):
+            continue
+        prev[metric] = (prev_mean, prev_n)
     shifts: list[dict] = []
     for cur in current:
-        p = prev.get(cur["metric"])
-        if p is None:
+        if not isinstance(cur, dict):
             continue
+        metric = cur.get("metric")
+        cur_mean = _finite_float(cur.get("mean"))
+        cur_n = cur.get("n")
+        if (
+            not isinstance(metric, str)
+            or metric not in prev
+            or cur_mean is None
+            or isinstance(cur_n, bool)
+            or not isinstance(cur_n, int)
+        ):
+            continue
+        prev_mean, prev_n = prev[metric]
         shifts.append(
             {
-                "metric": cur["metric"],
-                "prev_mean": p["mean"],
-                "mean": cur["mean"],
-                "delta": round(cur["mean"] - p["mean"], 4),
-                "n": cur["n"],
-                "prev_n": p["n"],
+                "metric": metric,
+                "prev_mean": prev_mean,
+                "mean": cur_mean,
+                "delta": round(cur_mean - prev_mean, 4),
+                "n": cur_n,
+                "prev_n": prev_n,
             }
         )
     shifts.sort(key=lambda x: abs(x["delta"]), reverse=True)
