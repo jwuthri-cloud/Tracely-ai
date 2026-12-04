@@ -192,3 +192,37 @@ def test_execution_problem_makes_quality_unavailable_even_with_a_failing_judge_r
     )
     assert out.verdict == "INCOMPLETE"
     assert all(c.status == "UNAVAILABLE" for c in out.checks)
+    assert out.detail["quality_checked"] is False
+    assert out.detail["quality_pass"] is None
+    assert out.detail["quality_score"] is None
+    assert out.detail["quality_reason"] == "not evaluated: replay error: no recorded call for tools:get_weather"
+
+
+def test_unavailable_quality_never_reports_quality_pass_true():
+    """Legacy flat quality fields must report None (not True) and surface the unavailable check."""
+    missing = evaluate_contract(QUALITY, "superset", _traj(*CLEAN), quality=[])
+    assert missing.detail["quality_checked"] is False
+    assert missing.detail["quality_pass"] is None
+    assert missing.detail["quality_score"] is None
+    assert "no result" in (missing.detail["quality_reason"] or "")
+
+    a = {**ASSERTIONS, "quality": {"score_names": ["q1", "q2"]}}
+    partial = evaluate_contract(
+        a, "superset", _traj(*CLEAN), quality=[{"score_name": "q1", "verdict": "PASS", "value": 1.0, "comment": "good"}]
+    )
+    assert partial.verdict == "INCOMPLETE"
+    assert partial.detail["quality_checked"] is False
+    assert partial.detail["quality_pass"] is None
+    assert partial.detail["quality_score_name"] == "q2"
+    assert partial.detail["quality_score"] is None
+    assert "no result" in (partial.detail["quality_reason"] or "")
+
+    no_verdict = evaluate_contract(QUALITY, "superset", _traj(*CLEAN), quality=[_q(None, "", 0.5)])
+    assert no_verdict.verdict == "INCOMPLETE"
+    assert no_verdict.detail["quality_pass"] is None
+    assert no_verdict.detail["quality_score"] is None
+    assert no_verdict.detail["quality_reason"] == "judge gave no verdict"
+
+
+def test_worst_gate_status_empty_defaults_to_pass():
+    assert worst_gate_status() == "PASS"

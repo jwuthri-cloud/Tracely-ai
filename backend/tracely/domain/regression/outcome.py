@@ -184,8 +184,24 @@ def evaluate_contract(
     verdict = aggregate(checks, execution)
     quality_checks = [c for c in checks if c.name.startswith("quality:")]
     q_failed = [c for c in quality_checks if c.status == FAIL]
-    q_worst = q_failed[0] if q_failed else (quality_checks[0] if quality_checks else None)
-    q_result = got.get(q_worst.name.removeprefix("quality:")) if q_worst else None
+    q_unavailable = [c for c in quality_checks if c.status == UNAVAILABLE]
+    q_worst = (
+        q_failed[0]
+        if q_failed
+        else (q_unavailable[0] if q_unavailable else (quality_checks[0] if quality_checks else None))
+    )
+    q_result = (
+        got.get(q_worst.name.removeprefix("quality:"))
+        if q_worst is not None and q_worst.status != UNAVAILABLE
+        else None
+    )
+    quality_checked = bool(quality_checks) and not q_unavailable
+    if q_failed:
+        quality_pass: bool | None = False
+    elif quality_checked:
+        quality_pass = True
+    else:
+        quality_pass = None
     merged = {
         **detail,
         "structural_verdict": structural,
@@ -194,8 +210,8 @@ def evaluate_contract(
         "policy": POLICY,
         "judges": judges or {},
         # Legacy flat keys the CLI/UI already read; kept so an old reader still explains the row.
-        "quality_checked": bool(quality_checks) and all(c.status != UNAVAILABLE for c in quality_checks),
-        "quality_pass": (not q_failed) if quality_checks else None,
+        "quality_checked": quality_checked,
+        "quality_pass": quality_pass,
         "quality_score": q_result.get("value") if q_result else None,
         "quality_score_name": q_worst.name.removeprefix("quality:") if q_worst else None,
         "quality_reason": q_result.get("comment") if q_result else (q_worst.reason if q_worst else None),
@@ -236,4 +252,4 @@ def gate_status(
 
 
 def worst_gate_status(*statuses: str) -> str:
-    return max(statuses, key=lambda s: GATE_SEVERITY.get(s, GATE_SEVERITY[FAIL]))
+    return max(statuses, key=lambda s: GATE_SEVERITY.get(s, GATE_SEVERITY[FAIL]), default=PASS)

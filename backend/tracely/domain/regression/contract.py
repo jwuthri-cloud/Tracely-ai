@@ -55,6 +55,17 @@ def _lookup(obj, key: str):
 _MISSING = object()
 
 
+def _json_equal(a: Any, b: Any) -> bool:
+    """JSON-aware structural equality that distinguishes booleans from ints/floats."""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(_json_equal(x, y) for x, y in zip(a, b, strict=True))
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(_json_equal(a[k], b[k]) for k in a)
+    return a == b
+
+
 def check_tool_args(predicates: list[dict], traj: Trajectory) -> list[str]:
     """Argument predicates: `[{tool, key, equals}]` — every call to `tool` must carry `key` ==
     `equals` (path keys allowed). Returns the violations, one line each. A tool that was never
@@ -70,7 +81,7 @@ def check_tool_args(predicates: list[dict], traj: Trajectory) -> list[str]:
             got = _lookup(_parsed(st.input), key)
             if got is _MISSING:
                 violations.append(f"{tool}: argument '{key}' missing")
-            elif got != p.get("equals"):
+            elif not _json_equal(got, p.get("equals")):
                 violations.append(f"{tool}: '{key}' was {json.dumps(got, default=str)[:80]}, expected {json.dumps(p.get('equals'), default=str)[:80]}")
     return violations
 
@@ -116,7 +127,7 @@ def evaluate_assertions(
     over = [
         f"{t}: called {produced.count(t)}×, max {n}"
         for t, n in limits.items()
-        if isinstance(n, int) and produced.count(t) > n
+        if isinstance(n, int) and not isinstance(n, bool) and produced.count(t) > n
     ]
     arg_violations = check_tool_args(assertions.get("tool_args") or [], traj)
     passed = tools_ok and error_ok and not forbidden and not over and not arg_violations
