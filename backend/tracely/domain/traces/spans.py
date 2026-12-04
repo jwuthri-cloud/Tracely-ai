@@ -20,7 +20,7 @@ def root_span(spans: list[dict]) -> dict:
     """The trace's root: the first span with no parent (or `is_app_root`). Falls back to spans[0]
     so callers never have to None-check on a non-empty list."""
     return next(
-        (s for s in spans if s.get("parent_span_id", "") == "" or s.get("is_app_root")),
+        (s for s in spans if not s.get("parent_span_id") or s.get("is_app_root")),
         spans[0],
     )
 
@@ -46,13 +46,29 @@ def system_prompt(spans: list[dict]) -> str:
     Returns "" when no span carries one — plenty of traces never send a system message."""
     for s in spans:
         raw = s.get("input")
-        if not raw or '"system"' not in str(raw):
-            continue  # cheap reject before paying for the JSON parse
-        try:
-            msgs = json.loads(raw) if isinstance(raw, str) else raw
-        except (ValueError, TypeError):
+        if not raw:
             continue
-        for m in msgs if isinstance(msgs, list) else []:
+        if isinstance(raw, str):
+            if '"system"' not in raw:
+                continue  # cheap reject before paying for the JSON parse
+            try:
+                parsed = json.loads(raw)
+            except (ValueError, TypeError):
+                continue
+        else:
+            parsed = raw
+        if isinstance(parsed, dict):
+            if isinstance(parsed.get("messages"), list):
+                msgs = parsed["messages"]
+            elif "role" in parsed:
+                msgs = [parsed]
+            else:
+                continue
+        elif isinstance(parsed, list):
+            msgs = parsed
+        else:
+            continue
+        for m in msgs:
             if not isinstance(m, dict) or m.get("role") != "system":
                 continue
             text = _content_text(m.get("content"))
@@ -94,8 +110,22 @@ class FailureFacts:
 
 def failure_facts(spans: list[dict]) -> FailureFacts:
     """Compute the FailureFacts for a trace. Pure: no I/O, no settings."""
+    if not spans:
+        return FailureFacts(
+            user_input="",
+            agent_answer="",
+            tools_requested=[],
+            tools_executed=[],
+            error_messages=[],
+            missing_tools=[],
+        )
     root = root_span(spans)
-    inp = next((s.get("input") for s in spans if s.get("input")), "") or ""
+    inp = (
+        root.get("input")
+        or next((s.get("input") for s in spans if s.get("input") and s.get("type") != "TOOL"), "")
+        or next((s.get("input") for s in spans if s.get("input")), "")
+        or ""
+    )
     # the agent's answer: prefer the root/non-tool output; a tool's raw payload is not the answer
     out = (
         root.get("output")
