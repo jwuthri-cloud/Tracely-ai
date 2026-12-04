@@ -91,7 +91,9 @@ def _text_of(value: Any, limit: int = 120) -> str:
                 return _preview(content, limit)
             if isinstance(content, list):  # Anthropic-style content blocks
                 text = " ".join(
-                    b.get("text", "") for b in content if isinstance(b, dict) and b.get("text")
+                    b["text"]
+                    for b in content
+                    if isinstance(b, dict) and isinstance(b.get("text"), str) and b["text"]
                 ).strip()
                 if text:
                     return _preview(text, limit)
@@ -123,7 +125,9 @@ def _user_text_of(value: Any, limit: int = 160) -> str:
         else:
             for key in ("messages", "input", "question", "query"):
                 if value.get(key):
-                    return _user_text_of(value[key], limit)
+                    found = _user_text_of(value[key], limit)
+                    if found:
+                        return found
             return ""
     if isinstance(value, list):
         for m in reversed(value):
@@ -131,7 +135,9 @@ def _user_text_of(value: Any, limit: int = 160) -> str:
                 content = m.get("content")
                 if isinstance(content, list):
                     content = " ".join(
-                        b.get("text", "") for b in content if isinstance(b, dict) and b.get("text")
+                        b["text"]
+                        for b in content
+                        if isinstance(b, dict) and isinstance(b.get("text"), str) and b["text"]
                     )
                 if isinstance(content, str) and content.strip():
                     return _preview(content, limit)
@@ -183,6 +189,21 @@ def _output_calls(value: Any) -> list[str]:
     return names
 
 
+def _format_delegation_args(raw_args: Any) -> str:
+    if raw_args is None:
+        return ""
+    if isinstance(raw_args, str):
+        try:
+            args = json.loads(raw_args or "{}")
+        except (ValueError, TypeError):
+            return _preview(raw_args)
+    else:
+        args = raw_args
+    if isinstance(args, dict):
+        return _preview(" ".join(str(v) for v in args.values() if v))
+    return _preview(args)
+
+
 def _delegation_say(span: dict, callee_alias: str) -> str:
     """The handoff text for a speech bubble. A DELEGATE span carries it as its input (`set_io`,
     a plain string); a tool-call-style handoff buries it in the function arguments of the
@@ -198,20 +219,35 @@ def _delegation_say(span: dict, callee_alias: str) -> str:
             msgs = json.loads(raw)
         except (ValueError, TypeError):
             return ""
+        target_lower = callee_alias.lower()
         for m in msgs if isinstance(msgs, list) else [msgs]:
-            for call in (m.get("tool_calls") or []) if isinstance(m, dict) else []:
-                fn = call.get("function") if isinstance(call, dict) else None
-                if not isinstance(fn, dict):
-                    continue  # free-form envelopes carry bare strings here — never crash on them
-                if str(fn.get("name") or "").lower() != callee_alias.lower():
+            if not isinstance(m, dict):
+                continue
+            raw_calls = m.get("tool_calls")
+            for call in raw_calls if isinstance(raw_calls, list) else []:
+                if not isinstance(call, dict):
                     continue
-                try:
-                    args = json.loads(fn.get("arguments") or "{}")
-                except (ValueError, TypeError):
-                    return _preview(fn.get("arguments"))
-                if isinstance(args, dict):
-                    return _preview(" ".join(str(v) for v in args.values() if v))
-                return _preview(args)
+                fn = call.get("function")
+                if isinstance(fn, dict):
+                    name = fn.get("name") or call.get("name")
+                    raw_args = fn.get("arguments")
+                else:
+                    name = call.get("name")
+                    raw_args = call.get("arguments")
+                if not isinstance(name, str) or name.lower() != target_lower:
+                    continue
+                return _format_delegation_args(raw_args)
+            content = m.get("content")
+            for block in content if isinstance(content, list) else []:
+                if not isinstance(block, dict) or block.get("type") not in (
+                    "tool_use",
+                    "tool_call",
+                ):
+                    continue
+                name = block.get("name")
+                if not isinstance(name, str) or name.lower() != target_lower:
+                    continue
+                return _format_delegation_args(block.get("input"))
     return ""
 
 
@@ -352,6 +388,7 @@ def build_replay(
             cursor = parent_of.get(cursor, "")
             hops += 1
         actor["parent"] = parent if parent in seen else ""
+    for actor in seen.values():
         depth, cursor, hops = 0, actor["parent"], 0
         while cursor and hops < 16:
             depth += 1

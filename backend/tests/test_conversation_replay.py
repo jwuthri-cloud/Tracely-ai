@@ -3,7 +3,7 @@
 import json
 from datetime import datetime, timedelta
 
-from tracely.domain.traces.replay import CUSTOMER, _user_text_of
+from tracely.domain.traces.replay import CUSTOMER, _delegation_say, _text_of, _user_text_of
 from tracely.domain.traces.replay import build_replay as _build_replay
 
 T0 = datetime(2026, 8, 15, 12, 0, 0)
@@ -499,3 +499,62 @@ def test_indexed_names_win_over_the_payload_and_junk_never_crashes():
         ]
     )
     assert [e["calls"] for e in r["events"]] == [["indexed"], [], [], []]
+
+
+def test_actor_depth_is_order_independent_for_multi_level_hierarchies():
+    """Child appearing earlier than its parent (clock skew or late delegation edge) must still
+    inherit the full ancestor chain depth once all parent links are resolved."""
+    spans = [
+        # Child runs at t=0, parent at t=10, grandparent at t=20; parent->child and
+        # grandparent->parent links come from tool_call_names / delegation edges.
+        span("c1", "", "TOOL", "leaf_work", 0, 50, agent="child"),
+        span("p1", "", "GENERATION", "mid_llm", 10, 50, agent="parent", tool_call_names=["child"]),
+        span("g1", "", "GENERATION", "top_llm", 20, 50, agent="grandparent", tool_call_names=["parent"]),
+    ]
+    r = build_replay(spans, {"grandparent": "grandparent", "parent": "parent", "child": "child"})
+    actors = {a["id"]: a for a in r["actors"]}
+    assert actors["grandparent"]["parent"] == "" and actors["grandparent"]["depth"] == 0
+    assert actors["parent"]["parent"] == "grandparent" and actors["parent"]["depth"] == 1
+    assert actors["child"]["parent"] == "parent" and actors["child"]["depth"] == 2
+    assert actors["child"]["kind"] == "subagent"
+
+
+def test_user_text_of_continues_past_wrapper_key_without_user_messages():
+    payload = json.dumps({
+        "messages": [{"role": "system", "content": "Be brief."}],
+        "question": "Where is my order?",
+    })
+    assert _user_text_of(payload) == "Where is my order?"
+
+
+def test_delegation_say_handles_non_list_tool_calls_dict_args_and_anthropic_tool_use():
+    # Non-list tool_calls must not raise TypeError.
+    bad_span = {"output": json.dumps({"role": "assistant", "tool_calls": 7})}
+    assert _delegation_say(bad_span, "faq") == ""
+
+    # Pre-parsed dict arguments should format their values cleanly instead of Python dict repr.
+    dict_args_span = {
+        "output": json.dumps({
+            "role": "assistant",
+            "tool_calls": [{"function": {"name": "faq", "arguments": {"query": "refund policy"}}}],
+        })
+    }
+    assert _delegation_say(dict_args_span, "faq") == "refund policy"
+
+    # Anthropic tool_use content blocks carry handoff arguments in `input`.
+    anthropic_span = {
+        "output": json.dumps({
+            "role": "assistant",
+            "content": [
+                {"type": "tool_use", "id": "tu_1", "name": "faq", "input": {"query": "shipping ETA"}}
+            ],
+        })
+    }
+    assert _delegation_say(anthropic_span, "faq") == "shipping ETA"
+
+
+def test_content_blocks_with_non_string_text_never_crash():
+    msg = json.dumps({"role": "assistant", "content": [{"type": "text", "text": 123}, {"type": "text", "text": "hello"}]})
+    assert _text_of(msg) == "hello"
+    user_msg = json.dumps([{"role": "user", "content": [{"type": "text", "text": 456}, {"type": "text", "text": "need help"}]}])
+    assert _user_text_of(user_msg) == "need help"
