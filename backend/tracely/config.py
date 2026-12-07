@@ -41,7 +41,8 @@ class Settings(BaseSettings):
     # endpoint). Blank = log only; the beat self-check still runs and still logs `selfcheck`.
     ops_alert_webhook: str = ""
 
-    # S3 / MinIO
+    # S3 / MinIO. On AWS S3, set the endpoint and both keys to "" to use the default credential
+    # chain (IRSA, instance role); the role then needs s3:PutObjectTagging too (see blob/s3.py).
     s3_endpoint_url: str = "http://localhost:9000"
     s3_region: str = "us-east-1"
     s3_access_key_id: str = "tracely"

@@ -17,22 +17,41 @@ log = structlog.get_logger()
 _client = None
 
 
+# Every raw OTLP body carries this object tag, so a bucket lifecycle rule can expire them by tag.
+# A prefix rule cannot: the bodies sit at `{prefix}{project}/otlp/`, one prefix per project, next
+# to `{project}/assistant/` and the `fixtures/` and `cases/` trees that must outlive them.
+OTLP_TAG = "tracely-kind=otlp"
+
+
 def _s3():
     global _client
     if _client is None:
+        # A blank endpoint or key means "real AWS S3 with the default credential chain" (IRSA,
+        # an instance role, AWS_PROFILE). Passing "" through would sign requests with an empty
+        # key instead of falling back to that chain.
         _client = boto3.client(
             "s3",
-            endpoint_url=settings.s3_endpoint_url,
+            endpoint_url=settings.s3_endpoint_url or None,
             region_name=settings.s3_region,
-            aws_access_key_id=settings.s3_access_key_id,
-            aws_secret_access_key=settings.s3_secret_access_key,
+            aws_access_key_id=settings.s3_access_key_id or None,
+            aws_secret_access_key=settings.s3_secret_access_key or None,
             config=Config(signature_version="s3v4", s3={"addressing_style": "path"}),
         )
     return _client
 
 
+def _is_otlp_body(key: str) -> bool:
+    """True for a key `event_blob_key` produced: `{prefix}{project}/otlp/{batch}.{ext}`."""
+    rest = key[len(settings.s3_event_prefix) :] if key.startswith(settings.s3_event_prefix) else ""
+    parts = rest.split("/")
+    return len(parts) == 3 and parts[1] == "otlp" and parts[0] not in ("fixtures", "cases")
+
+
 def put_blob(key: str, body: bytes, content_type: str = "application/octet-stream") -> None:
-    _s3().put_object(Bucket=settings.s3_bucket, Key=key, Body=body, ContentType=content_type)
+    extra = {"Tagging": OTLP_TAG} if _is_otlp_body(key) else {}
+    _s3().put_object(
+        Bucket=settings.s3_bucket, Key=key, Body=body, ContentType=content_type, **extra
+    )
 
 
 def get_blob(key: str) -> bytes:
